@@ -36,6 +36,20 @@ use crate::{
     l1_state::{cache::L1StateCacheInner, tip403::PolicyEvent},
 };
 
+alloy_sol_types::sol! {
+    contract LegacyZonePortal {
+        event DepositMade(
+            bytes32 indexed newCurrentDepositQueueHash,
+            address indexed sender,
+            address token,
+            address to,
+            uint128 netAmount,
+            uint128 fee,
+            bytes32 memo
+        );
+    }
+}
+
 /// Poll interval for the HTTP block filter fallback (500ms, matching L1 block time).
 const HTTP_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
 
@@ -806,6 +820,19 @@ impl Deposit {
         }
     }
 
+    /// Create a new deposit from the legacy Moderato portal event emitted
+    /// before `depositNumber` was added to `DepositMade`.
+    pub fn from_legacy_event(event: LegacyZonePortal::DepositMade) -> Self {
+        Self {
+            token: event.token,
+            sender: event.sender,
+            to: event.to,
+            amount: event.netAmount,
+            fee: event.fee,
+            memo: event.memo,
+        }
+    }
+
     /// Create a bounce-back deposit from an event.
     pub fn from_bounce_back(event: BounceBack, portal_address: Address) -> Self {
         Self {
@@ -982,8 +1009,9 @@ impl EnabledToken {
 
 impl L1PortalEvents {
     /// Event signature hashes that this container knows how to decode.
-    const SIGNATURE_HASHES: [B256; 6] = [
+    const SIGNATURE_HASHES: [B256; 7] = [
         DepositMade::SIGNATURE_HASH,
+        LegacyZonePortal::DepositMade::SIGNATURE_HASH,
         EncryptedDepositMade::SIGNATURE_HASH,
         BounceBack::SIGNATURE_HASH,
         TokenEnabled::SIGNATURE_HASH,
@@ -1010,6 +1038,20 @@ impl L1PortalEvents {
                 topic0 = ?log.topic0(),
                 "Skipping unknown portal event"
             );
+            return Ok(());
+        }
+        if log.topic0() == Some(&LegacyZonePortal::DepositMade::SIGNATURE_HASH) {
+            let event = LegacyZonePortal::DepositMade::decode_log(&log.inner)?.data;
+            info!(
+                l1_block = block_number,
+                token = %event.token,
+                sender = %event.sender,
+                to = %event.to,
+                amount = %event.netAmount,
+                "💰 Legacy deposit from L1"
+            );
+            self.deposits
+                .push(L1Deposit::Regular(Deposit::from_legacy_event(event)));
             return Ok(());
         }
         match ZonePortalEvents::decode_log(&log.inner)?.data {
@@ -1783,7 +1825,7 @@ mod tests {
     use super::*;
     use crate::abi::{DepositType, PORTAL_PENDING_SEQUENCER_SLOT, PORTAL_SEQUENCER_SLOT};
     use alloy_consensus::Header;
-    use alloy_primitives::{FixedBytes, address};
+    use alloy_primitives::{Bytes, FixedBytes, LogData, address, hex};
     use alloy_sol_types::SolEvent;
     use alloy_transport::mock::Asserter;
     use std::{
@@ -1945,6 +1987,75 @@ mod tests {
             log_index: None,
             removed: false,
         }
+    }
+
+    #[test]
+    fn test_push_log_decodes_moderato_legacy_deposit_without_deposit_number() {
+        let portal_address = address!("0x9B692219fD90a31186f5998aa69ddA62Fcf1B980");
+        let sender = address!("0xa8C28360e84eaf58cb408B979Cf9a5002B5c5717");
+        let token = address!("0x20C0000000000000000000000000000000000000");
+        let data = Bytes::from(
+            hex::decode(
+                "\
+                00000000000000000000000020c0000000000000000000000000000000000000\
+                000000000000000000000000a8c28360e84eaf58cb408b979cf9a5002b5c5717\
+                00000000000000000000000000000000000000000000000000000000000f4240\
+                0000000000000000000000000000000000000000000000000000000000000000\
+                0000000000000000000000000000000000000000000000000000000000000000",
+            )
+            .expect("valid event data"),
+        );
+        let log = Log {
+            inner: alloy_primitives::Log {
+                address: portal_address,
+                data: LogData::new_unchecked(
+                    vec![
+                        B256::from_slice(
+                            &hex::decode(
+                                "75ab26fe3a392fb5f2259a165dc4027a5144ecdd47f538d708c27d7d3623f28c",
+                            )
+                            .expect("valid topic0"),
+                        ),
+                        B256::from_slice(
+                            &hex::decode(
+                                "af2da424529f16a0698913692beceacc731a2f0d1ec9064a72f2af1fc3d0e059",
+                            )
+                            .expect("valid queue hash"),
+                        ),
+                        B256::from_slice(
+                            &hex::decode(
+                                "000000000000000000000000a8c28360e84eaf58cb408b979cf9a5002b5c5717",
+                            )
+                            .expect("valid sender topic"),
+                        ),
+                    ],
+                    data,
+                ),
+            },
+            block_hash: None,
+            block_number: None,
+            block_timestamp: None,
+            transaction_hash: None,
+            transaction_index: None,
+            log_index: None,
+            removed: false,
+        };
+
+        let mut events = L1PortalEvents::default();
+        events
+            .push_log(&log, 21_185_381)
+            .expect("legacy deposit should decode");
+
+        assert_eq!(events.deposits.len(), 1, "should enqueue one deposit");
+        let L1Deposit::Regular(deposit) = &events.deposits[0] else {
+            panic!("legacy deposit should be mapped to a regular deposit");
+        };
+        assert_eq!(deposit.token, token);
+        assert_eq!(deposit.sender, sender);
+        assert_eq!(deposit.to, sender);
+        assert_eq!(deposit.amount, 1_000_000);
+        assert_eq!(deposit.fee, 0);
+        assert_eq!(deposit.memo, B256::ZERO);
     }
 
     #[tokio::test]

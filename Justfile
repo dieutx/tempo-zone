@@ -219,6 +219,7 @@ zone-up name reset="false" profile="dev" args="":
         echo "Error: SEQUENCER_KEY env var not set and not found in $ZONE_JSON" >&2
         exit 1
     fi
+    export SEQUENCER_KEY="$SEQ_KEY"
     DATADIR="/tmp/tempo-zone-{{name}}"
     if [[ "{{reset}}" = "true" ]]; then
         rm -rf "$DATADIR" || true
@@ -242,7 +243,7 @@ zone-up name reset="false" profile="dev" args="":
                       --http.api all \
                       --datadir "$DATADIR" \
                       --log.file.directory "$DATADIR/logs" \
-                      --sequencer-key "$SEQ_KEY" \
+                      --sequencer \
                       {{args}}
 
 [group('zone')]
@@ -573,7 +574,7 @@ token-policy token rpc="":
 [group('zone')]
 [doc('Checks TIP-20 token balance for an account on the zone (port 8546)')]
 check-balance account token="0x20C0000000000000000000000000000000000000" rpc=zone_rpc:
-    @printf "Balance of {{account}}: " && cast call "{{token}}" "balanceOf(address)(uint256)" "{{account}}" --rpc-url "{{rpc}}"
+    @printf "Balance of {{account}}: " && cast call "{{token}}" "balanceOf(address)(uint256)" "{{account}}" --from "{{account}}" --rpc-url "{{rpc}}"
 
 [group('zone')]
 [doc('Generates a signed auth token for the private zone RPC. Requires PRIVATE_KEY env var. Reads zone metadata from generated/<name>/zone.json.')]
